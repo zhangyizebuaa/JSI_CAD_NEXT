@@ -1,23 +1,12 @@
 #include <iostream>
 #include <chrono>
+#include <cstring>
 
 #include "jsi_cad.hpp"
 #include "nurbs_data.hpp"
-
-__global__ void warmup_kernel(int *ptr, int n) {
-    int idx = threadIdx.x + blockIdx.x * blockDim.x;
-    if (idx < n) {
-        ptr[idx] += 1;
-    }
-}
+#include "common/common.cuh"
 
 int main() {
-    int *tmp;
-    checkError(cudaMalloc((void**)&tmp, 1024 * sizeof(int)), "alloc warmup");
-    checkError(cudaFree(tmp), "free warmup");
-    warmup_kernel<<<16384, 512>>>(nullptr, 0);
-    checkError(cudaDeviceSynchronize(), "warmup kernel error");
-
     init_cad();
 
     auto& nurbs_obj1 = dist_case1_obj1;
@@ -33,10 +22,10 @@ int main() {
     d_data_1 = (float*)allocate_from_workspace(nurbs_obj1.ndata * sizeof(float));
     d_data_2 = (float*)allocate_from_workspace(nurbs_obj2.ndata * sizeof(float));
 
-    checkError(cudaMemcpy(d_ivec_1, nurbs_obj1.ivec, 7 * sizeof(int), cudaMemcpyHostToDevice), "copy 1 ivec");
-    checkError(cudaMemcpy(d_data_1, nurbs_obj1.data, nurbs_obj1.ndata * sizeof(float), cudaMemcpyHostToDevice), "copy 1 data");
-    checkError(cudaMemcpy(d_ivec_2, nurbs_obj2.ivec, 7 * sizeof(int), cudaMemcpyHostToDevice), "copy 2 ivec");
-    checkError(cudaMemcpy(d_data_2, nurbs_obj2.data, nurbs_obj2.ndata * sizeof(float), cudaMemcpyHostToDevice), "copy 2 data");
+    cadMemcpy(d_ivec_1, nurbs_obj1.ivec, 7 * sizeof(int), CadMemcpyKind::HostToDevice);
+    cadMemcpy(d_data_1, nurbs_obj1.data, nurbs_obj1.ndata * sizeof(float), CadMemcpyKind::HostToDevice);
+    cadMemcpy(d_ivec_2, nurbs_obj2.ivec, 7 * sizeof(int), CadMemcpyKind::HostToDevice);
+    cadMemcpy(d_data_2, nurbs_obj2.data, nurbs_obj2.ndata * sizeof(float), CadMemcpyKind::HostToDevice);
     EvalAndConstructTask t1, t2;
     t1.d_ivec = d_ivec_1;
     t1.d_data = d_data_1;
@@ -110,11 +99,7 @@ int main() {
 
     // warmup
     // run_evaluation_and_construction_task(t1, 0);
-    cudaDeviceSynchronize();
-
-    // warmup
     minimum_distance(t1, t2);
-    cudaDeviceSynchronize();
 
     std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
 

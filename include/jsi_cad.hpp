@@ -2,8 +2,11 @@
 #define _JSI_CAD_HPP
 
 #include <string>
+#include <cstdio>
+#include <cstdlib>
 
-#include "cuda.h"
+using cudaError_t = int;
+inline constexpr int cudaSuccess = 0;
 
 struct EvalAndConstructTask {
     int *d_ivec;

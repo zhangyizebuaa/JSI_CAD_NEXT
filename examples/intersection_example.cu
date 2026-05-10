@@ -1,8 +1,10 @@
 #include <iostream>
 #include <chrono>
+#include <cstring>
 
 #include "jsi_cad.hpp"
 #include "nurbs_data.hpp"
+#include "common/common.cuh"
 
 int main() {
     init_cad();
@@ -14,14 +16,14 @@ int main() {
     float *d_data_1;
     int *d_ivec_2;
     float *d_data_2;
-    checkError(cudaMalloc((void**)&d_ivec_1, 7 * sizeof(int)), "alloc 1 d_ivec");
-    checkError(cudaMalloc((void**)&d_data_1, nurbs_obj1.ndata * sizeof(float)), "alloc 1 d_data");
-    checkError(cudaMalloc((void**)&d_ivec_2, 7 * sizeof(int)), "alloc 2 d_ivec");
-    checkError(cudaMalloc((void**)&d_data_2, nurbs_obj2.ndata * sizeof(float)), "alloc 2 d_data");
-    checkError(cudaMemcpy(d_ivec_1, nurbs_obj1.ivec, 7 * sizeof(int), cudaMemcpyHostToDevice), "copy 1 ivec");
-    checkError(cudaMemcpy(d_data_1, nurbs_obj1.data, nurbs_obj1.ndata * sizeof(float), cudaMemcpyHostToDevice), "copy 1 data");
-    checkError(cudaMemcpy(d_ivec_2, nurbs_obj2.ivec, 7 * sizeof(int), cudaMemcpyHostToDevice), "copy 2 ivec");
-    checkError(cudaMemcpy(d_data_2, nurbs_obj2.data, nurbs_obj2.ndata * sizeof(float), cudaMemcpyHostToDevice), "copy 2 data");
+    d_ivec_1 = (int *)allocate_from_workspace(7 * sizeof(int));
+    d_data_1 = (float *)allocate_from_workspace(nurbs_obj1.ndata * sizeof(float));
+    d_ivec_2 = (int *)allocate_from_workspace(7 * sizeof(int));
+    d_data_2 = (float *)allocate_from_workspace(nurbs_obj2.ndata * sizeof(float));
+    cadMemcpy(d_ivec_1, nurbs_obj1.ivec, 7 * sizeof(int), CadMemcpyKind::HostToDevice);
+    cadMemcpy(d_data_1, nurbs_obj1.data, nurbs_obj1.ndata * sizeof(float), CadMemcpyKind::HostToDevice);
+    cadMemcpy(d_ivec_2, nurbs_obj2.ivec, 7 * sizeof(int), CadMemcpyKind::HostToDevice);
+    cadMemcpy(d_data_2, nurbs_obj2.data, nurbs_obj2.ndata * sizeof(float), CadMemcpyKind::HostToDevice);
     EvalAndConstructTask t1, t2;
     t1.d_ivec = d_ivec_1;
     t1.d_data = d_data_1;

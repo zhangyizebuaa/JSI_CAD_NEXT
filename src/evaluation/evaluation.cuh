@@ -1,7 +1,6 @@
 #ifndef _EVALUATION_CUH
 #define _EVALUATION_CUH
 
-__global__
 void
 EG_spline2dDeriv_irrational(int *ivec,
                  float *data,
@@ -12,7 +11,6 @@ EG_spline2dDeriv_irrational(int *ivec,
                  int nuv,
                  float *results);
 
-__global__
 void
 EG_spline2dDeriv_irrational_opt(int *ivec,
                  float *data,
@@ -21,6 +19,8 @@ EG_spline2dDeriv_irrational_opt(int *ivec,
                  float ustart,
                  float vstart,
                  int nuv,
+                 int ystart,
+                 int yend,
                  float *results);
 
 #endif
