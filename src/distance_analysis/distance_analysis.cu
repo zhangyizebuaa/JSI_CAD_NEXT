@@ -25,6 +25,85 @@ static int k_of_topk = 8;
 static int max_layers = 4;
 static bool use_time = false;
 
+static constexpr float kDistInf = 1.0e30f;
+static constexpr int kDistTile = 64;
+static constexpr int kMaxPairsPerRound = 2048;
+
+struct IdxPair {
+  int i;
+  int j;
+};
+
+struct PairRef {
+  size_t chain;
+  int slot;  // aligned patch index when side1.size()==side2.size()
+  int i;
+  int j;
+};
+
+struct DistChain {
+  std::vector<AABBResult> side1;
+  std::vector<AABBResult> side2;
+};
+
+static std::pair<size_t, size_t> find_aabb(size_t id, std::vector<AABBResult> &aabbs);
+
+// Default on. CAD_DIST_PAIR_REFINE=0 restores legacy bilateral mask refine.
+static bool dist_use_pair_refine() {
+  const char *e = std::getenv("CAD_DIST_PAIR_REFINE");
+  return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
+}
+
+static inline float CenterDistanceSq(size_t i, size_t j, const float *c1, const float *c2) {
+  const float dx = c1[i * 3] - c2[j * 3];
+  const float dy = c1[i * 3 + 1] - c2[j * 3 + 1];
+  const float dz = c1[i * 3 + 2] - c2[j * 3 + 2];
+  return dx * dx + dy * dy + dz * dz;
+}
+
+static inline void TopKPushSq(float *buf, int k, float d2) {
+  if (d2 >= buf[k - 1]) return;
+  buf[k - 1] = d2;
+  for (int t = k - 1; t > 0 && buf[t] < buf[t - 1]; --t) {
+    const float tmp = buf[t];
+    buf[t] = buf[t - 1];
+    buf[t - 1] = tmp;
+  }
+}
+
+static inline void TopKPushSq8(float *buf, float d2) {
+  if (d2 >= buf[7]) return;
+  buf[7] = d2;
+  if (buf[7] < buf[6]) std::swap(buf[7], buf[6]);
+  if (buf[6] < buf[5]) std::swap(buf[6], buf[5]);
+  if (buf[5] < buf[4]) std::swap(buf[5], buf[4]);
+  if (buf[4] < buf[3]) std::swap(buf[4], buf[3]);
+  if (buf[3] < buf[2]) std::swap(buf[3], buf[2]);
+  if (buf[2] < buf[1]) std::swap(buf[2], buf[1]);
+  if (buf[1] < buf[0]) std::swap(buf[1], buf[0]);
+}
+
+static inline void TopKPushSqDispatch(float *buf, int k, float d2) {
+  if (k == 8) {
+    TopKPushSq8(buf, d2);
+  } else {
+    TopKPushSq(buf, k, d2);
+  }
+}
+
+static std::vector<float> g_dist_thread_top_pool;
+
+static float *DistThreadTopPool(int nthreads, int topk) {
+  const size_t need = static_cast<size_t>(nthreads) * static_cast<size_t>(topk);
+  if (g_dist_thread_top_pool.size() < need) {
+    g_dist_thread_top_pool.assign(need, kDistInf);
+  } else {
+    std::fill(g_dist_thread_top_pool.begin(), g_dist_thread_top_pool.begin() + static_cast<std::ptrdiff_t>(need),
+              kDistInf);
+  }
+  return g_dist_thread_top_pool.data();
+}
+
 static void gather_idx_kernel_host(int *data_out, size_t size, int max_num, const int *pos, const int *pre) {
   for (size_t i = 0; i < size; ++i) {
     if (pre[i] && pre[i] < max_num) data_out[pos[i] - 1] = static_cast<int>(i);
@@ -33,7 +112,6 @@ static void gather_idx_kernel_host(int *data_out, size_t size, int max_num, cons
 
 static void construct_aabbs_distance_host(int un, int vn, const float *points, float *center, float *radius,
                                           float *diagonal) {
-  // Matches FORMER `construct_aabbs_distance` kernel (including k margin); k==0 matches legacy behavior.
   const float k = 0.0f;
 #pragma omp parallel for schedule(static) collapse(2) if (un * vn > 2048)
   for (int i = 0; i < un - 1; ++i) {
@@ -107,59 +185,142 @@ AABBResult run_evaluation_and_construction_task(EvalAndConstructTask &task, CadS
 
 CheckDistanceResult check_distance_of_aabbs(CheckDistanceTask t) {
   CAD_PROFILE_SCOPE("check_distance_of_aabbs");
-  size_t num_elements = t.aabb_cnt1 * t.aabb_cnt2;
+  const size_t num_elements = t.aabb_cnt1 * t.aabb_cnt2;
   int *mask1 = static_cast<int *>(allocate_from_workspace(t.aabb_cnt1 * sizeof(int)));
   int *mask2 = static_cast<int *>(allocate_from_workspace(t.aabb_cnt2 * sizeof(int)));
-  float *distance_ab = static_cast<float *>(allocate_from_workspace(num_elements * sizeof(float)));
   cadMemset(mask1, 0, t.aabb_cnt1 * sizeof(int));
   cadMemset(mask2, 0, t.aabb_cnt2 * sizeof(int));
 
+  const float *__restrict c1 = t.d_aabb_layer1_center;
+  const float *__restrict c2 = t.d_aabb_layer2_center;
+  const int topk = std::max(1, k_of_topk);
+  const size_t k_index = std::min(static_cast<size_t>(topk), num_elements) - 1;
+
   float kth_distance = 0.0f;
-  // FORMER path: host fills distances then CUB radix sort equivalent (no Ascend shortcut).
+  float kth_sq = 0.0f;
 
-  // Pairwise center L2 distance; same expression as FORMER `para_check_aabbs_distance` kernel.
-#pragma omp parallel for schedule(static) if (num_elements > 10000)
-  for (long long idx = 0; idx < static_cast<long long>(num_elements); ++idx) {
-    size_t i = static_cast<size_t>(idx) / t.aabb_cnt2;
-    size_t j = static_cast<size_t>(idx) % t.aabb_cnt2;
-    float dx = std::fabs(t.d_aabb_layer1_center[i * 3] - t.d_aabb_layer2_center[j * 3]);
-    float dy = std::fabs(t.d_aabb_layer1_center[i * 3 + 1] - t.d_aabb_layer2_center[j * 3 + 1]);
-    float dz = std::fabs(t.d_aabb_layer1_center[i * 3 + 2] - t.d_aabb_layer2_center[j * 3 + 2]);
-    distance_ab[idx] = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (num_elements == 0) {
+    CheckDistanceResult empty{};
+    empty.d_mask_1 = mask1;
+    empty.d_mask_2 = mask2;
+    empty.naabbs_1 = t.aabb_cnt1;
+    empty.naabbs_2 = t.aabb_cnt2;
+    empty.h_kth_distance = 0.0f;
+    return empty;
   }
 
-  // FORMER: CUB DeviceRadixSort ascending, then k-th key. Same k-th order statistic as sorting scratch[k].
-  std::vector<float> scratch(distance_ab, distance_ab + num_elements);
-  size_t k = std::min(static_cast<size_t>(k_of_topk), num_elements) - 1;
-  const auto k_end = scratch.begin() + static_cast<std::ptrdiff_t>(k) + 1;
-  std::partial_sort(scratch.begin(), k_end, scratch.end());
-  kth_distance = scratch[k];
+  if (num_elements == 1) {
+    kth_sq = CenterDistanceSq(0, 0, c1, c2);
+    kth_distance = std::sqrt(kth_sq);
+    mask1[0] = 1;
+    mask2[0] = 1;
+    CheckDistanceResult res;
+    res.d_mask_1 = mask1;
+    res.d_mask_2 = mask2;
+    res.naabbs_1 = t.aabb_cnt1;
+    res.naabbs_2 = t.aabb_cnt2;
+    res.h_kth_distance = kth_distance;
+    return res;
+  }
 
-  // Same semantics as FORMER `para_mark_mask` (atomicOr): mark side if any pair along the other axis is within kth.
-#pragma omp parallel for schedule(static) if (t.aabb_cnt1 * t.aabb_cnt2 > 10000)
-  for (long long i = 0; i < static_cast<long long>(t.aabb_cnt1); ++i) {
-    int hit = 0;
-    size_t base = static_cast<size_t>(i) * t.aabb_cnt2;
-    for (size_t j = 0; j < t.aabb_cnt2; ++j) {
-      if (distance_ab[base + j] <= kth_distance) {
-        hit = 1;
-        break;
+#ifdef _OPENMP
+  const int nthreads = omp_get_max_threads();
+#else
+  const int nthreads = 1;
+#endif
+  float *thread_top = DistThreadTopPool(nthreads, topk);
+  const long long cnt1_ll = static_cast<long long>(t.aabb_cnt1);
+  const long long cnt2_ll = static_cast<long long>(t.aabb_cnt2);
+
+#ifdef _OPENMP
+#pragma omp parallel if (num_elements > 4096)
+  {
+    const int tid = omp_get_thread_num();
+    float *local = thread_top + static_cast<size_t>(tid) * static_cast<size_t>(topk);
+#pragma omp for collapse(2) schedule(static) nowait
+    for (long long i0 = 0; i0 < cnt1_ll; i0 += kDistTile) {
+      for (long long j0 = 0; j0 < cnt2_ll; j0 += kDistTile) {
+        const long long i1 = std::min(i0 + kDistTile, cnt1_ll);
+        const long long j1 = std::min(j0 + kDistTile, cnt2_ll);
+        for (long long i = i0; i < i1; ++i) {
+          for (long long j = j0; j < j1; ++j) {
+            TopKPushSqDispatch(local, topk, CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(j), c1, c2));
+          }
+        }
       }
     }
-    mask1[i] = hit;
   }
-
-#pragma omp parallel for schedule(static) if (t.aabb_cnt1 * t.aabb_cnt2 > 10000)
-  for (long long j = 0; j < static_cast<long long>(t.aabb_cnt2); ++j) {
-    int hit = 0;
-    for (size_t i = 0; i < t.aabb_cnt1; ++i) {
-      if (distance_ab[i * t.aabb_cnt2 + static_cast<size_t>(j)] <= kth_distance) {
-        hit = 1;
-        break;
+#else
+  float *local = thread_top;
+  for (long long i0 = 0; i0 < cnt1_ll; i0 += kDistTile) {
+    for (long long j0 = 0; j0 < cnt2_ll; j0 += kDistTile) {
+      const long long i1 = std::min(i0 + kDistTile, cnt1_ll);
+      const long long j1 = std::min(j0 + kDistTile, cnt2_ll);
+      for (long long i = i0; i < i1; ++i) {
+        for (long long j = j0; j < j1; ++j) {
+          TopKPushSqDispatch(local, topk, CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(j), c1, c2));
+        }
       }
     }
-    mask2[j] = hit;
   }
+#endif
+
+  std::vector<float> merged(static_cast<size_t>(nthreads) * static_cast<size_t>(topk));
+  size_t m = 0;
+  for (int tid = 0; tid < nthreads; ++tid) {
+    const float *src = thread_top + static_cast<size_t>(tid) * static_cast<size_t>(topk);
+    for (int s = 0; s < topk; ++s) {
+      if (src[s] < kDistInf) merged[m++] = src[s];
+    }
+  }
+  if (m == 0) {
+    kth_sq = 0.0f;
+  } else {
+    const size_t kk = std::min(k_index, m - 1);
+    const auto k_end = merged.begin() + static_cast<std::ptrdiff_t>(kk) + 1;
+    std::partial_sort(merged.begin(), k_end, merged.begin() + static_cast<std::ptrdiff_t>(m));
+    kth_sq = merged[kk];
+  }
+  kth_distance = std::sqrt(kth_sq);
+
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static) if (num_elements > 4096)
+  for (long long i0 = 0; i0 < cnt1_ll; i0 += kDistTile) {
+    for (long long j0 = 0; j0 < cnt2_ll; j0 += kDistTile) {
+      const long long i1 = std::min(i0 + kDistTile, cnt1_ll);
+      const long long j1 = std::min(j0 + kDistTile, cnt2_ll);
+      for (long long i = i0; i < i1; ++i) {
+        const size_t iu = static_cast<size_t>(i);
+        for (long long j = j0; j < j1; ++j) {
+          const size_t ju = static_cast<size_t>(j);
+          if (mask1[iu] && mask2[ju]) continue;
+          if (CenterDistanceSq(iu, ju, c1, c2) <= kth_sq) {
+            mask1[iu] = 1;
+            mask2[ju] = 1;
+          }
+        }
+      }
+    }
+  }
+#else
+  for (long long i0 = 0; i0 < cnt1_ll; i0 += kDistTile) {
+    for (long long j0 = 0; j0 < cnt2_ll; j0 += kDistTile) {
+      const long long i1 = std::min(i0 + kDistTile, cnt1_ll);
+      const long long j1 = std::min(j0 + kDistTile, cnt2_ll);
+      for (long long i = i0; i < i1; ++i) {
+        const size_t iu = static_cast<size_t>(i);
+        for (long long j = j0; j < j1; ++j) {
+          const size_t ju = static_cast<size_t>(j);
+          if (mask1[iu] && mask2[ju]) continue;
+          if (CenterDistanceSq(iu, ju, c1, c2) <= kth_sq) {
+            mask1[iu] = 1;
+            mask2[ju] = 1;
+          }
+        }
+      }
+    }
+  }
+#endif
 
   CheckDistanceResult res;
   res.d_mask_1 = mask1;
@@ -168,6 +329,374 @@ CheckDistanceResult check_distance_of_aabbs(CheckDistanceTask t) {
   res.naabbs_2 = t.aabb_cnt2;
   res.h_kth_distance = kth_distance;
   return res;
+}
+
+static int chain_aabb_count(const std::vector<AABBResult> &side) {
+  int n = 0;
+  for (const auto &a : side) {
+    n += a.naabb_width * a.naabb_width;
+  }
+  return n;
+}
+
+// One patch per side: use workspace pointers directly (no merge).
+static void chain_matrix_view(const DistChain &ch, const float **c1, const float **c2, int *n1, int *n2) {
+  if (ch.side1.size() == 1 && ch.side2.size() == 1) {
+    *n1 = ch.side1[0].naabb_width * ch.side1[0].naabb_width;
+    *n2 = ch.side2[0].naabb_width * ch.side2[0].naabb_width;
+    *c1 = ch.side1[0].d_aabb_center;
+    *c2 = ch.side2[0].d_aabb_center;
+    return;
+  }
+  static thread_local std::vector<float> buf1, buf2;
+  int pos1 = 0;
+  int pos2 = 0;
+  int total1 = chain_aabb_count(ch.side1);
+  int total2 = chain_aabb_count(ch.side2);
+  buf1.resize(static_cast<size_t>(total1) * 3);
+  buf2.resize(static_cast<size_t>(total2) * 3);
+  for (const auto &a : ch.side1) {
+    const int ec = a.naabb_width * a.naabb_width;
+    cadMemcpy(buf1.data() + 3 * pos1, a.d_aabb_center, ec * 3 * sizeof(float), CadMemcpyKind::DeviceToHost);
+    pos1 += ec;
+  }
+  for (const auto &a : ch.side2) {
+    const int ec = a.naabb_width * a.naabb_width;
+    cadMemcpy(buf2.data() + 3 * pos2, a.d_aabb_center, ec * 3 * sizeof(float), CadMemcpyKind::DeviceToHost);
+    pos2 += ec;
+  }
+  *n1 = total1;
+  *n2 = total2;
+  *c1 = buf1.data();
+  *c2 = buf2.data();
+}
+
+static float dist_merge_thread_top_kth_sq(float *thread_top, int nthreads, int topk, size_t num_elements) {
+  std::vector<float> merged(static_cast<size_t>(nthreads) * static_cast<size_t>(topk));
+  size_t m = 0;
+  for (int tid = 0; tid < nthreads; ++tid) {
+    const float *src = thread_top + static_cast<size_t>(tid) * static_cast<size_t>(topk);
+    for (int s = 0; s < topk; ++s) {
+      if (src[s] < kDistInf) merged[m++] = src[s];
+    }
+  }
+  if (m == 0) return 0.0f;
+  const size_t k_index = std::min(static_cast<size_t>(topk), num_elements) - 1;
+  const size_t kk = std::min(k_index, m - 1);
+  const auto k_end = merged.begin() + static_cast<std::ptrdiff_t>(kk) + 1;
+  std::partial_sort(merged.begin(), k_end, merged.begin() + static_cast<std::ptrdiff_t>(m));
+  return merged[kk];
+}
+
+static void dist_matrix_topk(int n1, int n2, const float *c1, const float *c2, float *thread_top, int topk,
+                             int nthreads) {
+  if (n1 <= 0 || n2 <= 0) return;
+  const long long cnt1_ll = n1;
+  const long long cnt2_ll = n2;
+#ifdef _OPENMP
+#pragma omp parallel if (static_cast<long long>(n1) * n2 > 4096)
+  {
+    const int tid = omp_get_thread_num();
+    float *local = thread_top + static_cast<size_t>(tid) * static_cast<size_t>(topk);
+#pragma omp for collapse(2) schedule(static) nowait
+    for (long long i0 = 0; i0 < cnt1_ll; i0 += kDistTile) {
+      for (long long j0 = 0; j0 < cnt2_ll; j0 += kDistTile) {
+        const long long i1 = std::min(i0 + kDistTile, cnt1_ll);
+        const long long j1 = std::min(j0 + kDistTile, cnt2_ll);
+        for (long long i = i0; i < i1; ++i) {
+          for (long long j = j0; j < j1; ++j) {
+            TopKPushSqDispatch(local, topk, CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(j), c1, c2));
+          }
+        }
+      }
+    }
+  }
+#else
+  float *local = thread_top;
+  for (long long i0 = 0; i0 < cnt1_ll; i0 += kDistTile) {
+    for (long long j0 = 0; j0 < cnt2_ll; j0 += kDistTile) {
+      const long long i1 = std::min(i0 + kDistTile, cnt1_ll);
+      const long long j1 = std::min(j0 + kDistTile, cnt2_ll);
+      for (long long i = i0; i < i1; ++i) {
+        for (long long j = j0; j < j1; ++j) {
+          TopKPushSqDispatch(local, topk, CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(j), c1, c2));
+        }
+      }
+    }
+  }
+#endif
+}
+
+static int dist_matrix_collect_pairs(int n1, int n2, const float *c1, const float *c2, float kth_sq, IdxPair *out,
+                                     int max_out) {
+  if (n1 <= 0 || n2 <= 0 || max_out <= 0) return 0;
+#ifdef _OPENMP
+  std::vector<std::vector<IdxPair>> thread_bufs;
+#pragma omp parallel if (static_cast<long long>(n1) * n2 > 4096)
+  {
+    const int tid = omp_get_thread_num();
+#pragma omp single
+    { thread_bufs.resize(static_cast<size_t>(omp_get_num_threads())); }
+    auto &local = thread_bufs[static_cast<size_t>(tid)];
+#pragma omp for collapse(2) schedule(static) nowait
+    for (int i = 0; i < n1; ++i) {
+      for (int j = 0; j < n2; ++j) {
+        if (CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(j), c1, c2) <= kth_sq) {
+          local.push_back({i, j});
+        }
+      }
+    }
+  }
+  int count = 0;
+  for (auto &local : thread_bufs) {
+    for (const auto &p : local) {
+      if (count >= max_out) return count;
+      out[count++] = p;
+    }
+  }
+  return count;
+#else
+  int count = 0;
+  for (int i = 0; i < n1; ++i) {
+    for (int j = 0; j < n2; ++j) {
+      if (count >= max_out) return count;
+      if (CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(j), c1, c2) <= kth_sq) {
+        out[count].i = i;
+        out[count].j = j;
+        ++count;
+      }
+    }
+  }
+  return count;
+#endif
+}
+
+// Top-K pass + pair enumeration (no bilateral mask pass — saves one full matrix scan vs check_distance + collect).
+static float dist_matrix_topk_then_collect_pairs(int n1, int n2, const float *c1, const float *c2, int topk,
+                                                 IdxPair *out_pairs, int max_out, int *out_count) {
+  if (out_count) *out_count = 0;
+  if (n1 <= 0 || n2 <= 0 || max_out <= 0) return 0.0f;
+  const int tk = std::max(1, topk);
+  const size_t num_elements = static_cast<size_t>(n1) * static_cast<size_t>(n2);
+#ifdef _OPENMP
+  const int nthreads = omp_get_max_threads();
+#else
+  const int nthreads = 1;
+#endif
+  float *thread_top = DistThreadTopPool(nthreads, tk);
+  dist_matrix_topk(n1, n2, c1, c2, thread_top, tk, nthreads);
+  const float kth_sq = dist_merge_thread_top_kth_sq(thread_top, nthreads, tk, num_elements);
+  const int n = dist_matrix_collect_pairs(n1, n2, c1, c2, kth_sq, out_pairs, max_out);
+  if (out_count) *out_count = n;
+  if (n >= max_out) {
+    printf("WARNING: distance pair cap %d hit\n", max_out);
+  }
+  return std::sqrt(kth_sq);
+}
+
+static bool dist_chain_is_aligned(const DistChain &ch) {
+  return ch.side1.size() == ch.side2.size() && ch.side1.size() > 1;
+}
+
+static float dist_unified_chain_check(const DistChain &ch, std::vector<PairRef> &out_pairs) {
+  out_pairs.clear();
+  if (ch.side1.size() != 1 || ch.side2.size() != 1) return 0.0f;
+  const auto &a1 = ch.side1[0];
+  const auto &a2 = ch.side2[0];
+  const int n1 = a1.naabb_width * a1.naabb_width;
+  const int n2 = a2.naabb_width * a2.naabb_width;
+  std::vector<IdxPair> local(static_cast<size_t>(kMaxPairsPerRound));
+  int np = 0;
+  const float kth_dist = dist_matrix_topk_then_collect_pairs(n1, n2, a1.d_aabb_center, a2.d_aabb_center, k_of_topk,
+                                                             local.data(), kMaxPairsPerRound, &np);
+  out_pairs.reserve(static_cast<size_t>(np));
+  for (int k = 0; k < np; ++k) {
+    out_pairs.push_back({0, 0, local[static_cast<size_t>(k)].i, local[static_cast<size_t>(k)].j});
+  }
+  return kth_dist;
+}
+
+static float dist_aligned_chain_check(const DistChain &ch, std::vector<PairRef> &out_pairs) {
+  out_pairs.clear();
+  const size_t p = ch.side1.size();
+  if (p == 0 || p != ch.side2.size()) return 0.0f;
+
+  const int topk = std::max(1, k_of_topk);
+#ifdef _OPENMP
+  const int nthreads = omp_get_max_threads();
+#else
+  const int nthreads = 1;
+#endif
+  float *thread_top = DistThreadTopPool(nthreads, topk);
+  size_t total_elems = 0;
+  for (size_t k = 0; k < p; ++k) {
+    const int n1 = ch.side1[k].naabb_width * ch.side1[k].naabb_width;
+    const int n2 = ch.side2[k].naabb_width * ch.side2[k].naabb_width;
+    total_elems += static_cast<size_t>(n1) * static_cast<size_t>(n2);
+    dist_matrix_topk(n1, n2, ch.side1[k].d_aabb_center, ch.side2[k].d_aabb_center, thread_top, topk, nthreads);
+  }
+  if (total_elems == 0) return 0.0f;
+
+  const float kth_sq = dist_merge_thread_top_kth_sq(thread_top, nthreads, topk, total_elems);
+
+  std::vector<IdxPair> local(static_cast<size_t>(kMaxPairsPerRound));
+  for (size_t slot = 0; slot < p && static_cast<int>(out_pairs.size()) < kMaxPairsPerRound; ++slot) {
+    const int n1 = ch.side1[slot].naabb_width * ch.side1[slot].naabb_width;
+    const int n2 = ch.side2[slot].naabb_width * ch.side2[slot].naabb_width;
+    const int room = kMaxPairsPerRound - static_cast<int>(out_pairs.size());
+    const int n = dist_matrix_collect_pairs(n1, n2, ch.side1[slot].d_aabb_center, ch.side2[slot].d_aabb_center, kth_sq,
+                                            local.data(), room);
+    for (int t = 0; t < n; ++t) {
+      out_pairs.push_back({0, static_cast<int>(slot), local[static_cast<size_t>(t)].i, local[static_cast<size_t>(t)].j});
+    }
+  }
+  if (static_cast<int>(out_pairs.size()) >= kMaxPairsPerRound) {
+    printf("WARNING: distance pair cap %d hit\n", kMaxPairsPerRound);
+  }
+  return std::sqrt(kth_sq);
+}
+
+static float dist_chains_check(const std::vector<DistChain> &chains, std::vector<PairRef> &out_pairs) {
+  if (chains.size() == 1) {
+    const auto &ch = chains[0];
+    if (ch.side1.size() == 1 && ch.side2.size() == 1) {
+      return dist_unified_chain_check(ch, out_pairs);
+    }
+    if (dist_chain_is_aligned(ch)) {
+      return dist_aligned_chain_check(ch, out_pairs);
+    }
+  }
+  out_pairs.clear();
+  if (chains.empty()) return 0.0f;
+  size_t total_elems = 0;
+  for (const auto &ch : chains) {
+    const int n1 = chain_aabb_count(ch.side1);
+    const int n2 = chain_aabb_count(ch.side2);
+    total_elems += static_cast<size_t>(n1) * static_cast<size_t>(n2);
+  }
+  if (total_elems == 0) return 0.0f;
+  const int topk = std::max(1, k_of_topk);
+#ifdef _OPENMP
+  const int nthreads = omp_get_max_threads();
+#else
+  const int nthreads = 1;
+#endif
+  float *thread_top = DistThreadTopPool(nthreads, topk);
+  for (size_t ci = 0; ci < chains.size(); ++ci) {
+    const float *c1 = nullptr;
+    const float *c2 = nullptr;
+    int n1 = 0;
+    int n2 = 0;
+    chain_matrix_view(chains[ci], &c1, &c2, &n1, &n2);
+    dist_matrix_topk(n1, n2, c1, c2, thread_top, topk, nthreads);
+  }
+  const float kth_sq = dist_merge_thread_top_kth_sq(thread_top, nthreads, topk, total_elems);
+  std::vector<IdxPair> local_pairs(static_cast<size_t>(kMaxPairsPerRound));
+  for (size_t ci = 0; ci < chains.size() && static_cast<int>(out_pairs.size()) < kMaxPairsPerRound; ++ci) {
+    const float *c1 = nullptr;
+    const float *c2 = nullptr;
+    int n1 = 0;
+    int n2 = 0;
+    chain_matrix_view(chains[ci], &c1, &c2, &n1, &n2);
+    const int room = kMaxPairsPerRound - static_cast<int>(out_pairs.size());
+    const int n = dist_matrix_collect_pairs(n1, n2, c1, c2, kth_sq, local_pairs.data(), room);
+    for (int k = 0; k < n; ++k) {
+      out_pairs.push_back({ci, 0, local_pairs[static_cast<size_t>(k)].i, local_pairs[static_cast<size_t>(k)].j});
+    }
+  }
+  if (static_cast<int>(out_pairs.size()) >= kMaxPairsPerRound) {
+    printf("WARNING: distance pair cap %d hit\n", kMaxPairsPerRound);
+  }
+  return std::sqrt(kth_sq);
+}
+
+static EvalAndConstructTask make_refine_task(const EvalAndConstructTask &tmpl, const AABBResult &aabb, int bbox_id,
+                                             int side, int nuv) {
+  const float ustep = (aabb.ustop - aabb.ustart) / aabb.nuv;
+  const float vstep = (aabb.vstop - aabb.vstart) / aabb.nuv;
+  const int x = bbox_id % aabb.naabb_width;
+  const int y = bbox_id / aabb.naabb_width;
+  EvalAndConstructTask t = tmpl;
+  t.eval_task_side = side;
+  t.nuv = nuv;
+  t.ustart = aabb.ustart + ustep * x;
+  t.ustop = t.ustart + ustep;
+  t.vstart = aabb.vstart + vstep * y;
+  t.vstop = t.vstart + vstep;
+  return t;
+}
+
+static float minimum_distance_pair_refine(const EvalAndConstructTask &t1, const EvalAndConstructTask &t2) {
+  std::vector<DistChain> chains(1);
+  {
+    EvalAndConstructTask a = t1;
+    EvalAndConstructTask b = t2;
+    chains[0].side1.push_back(run_evaluation_and_construction_task(a, cuda_streams[current_stream_id]));
+    current_stream_id = (current_stream_id + 1) % num_cuda_streams;
+    chains[0].side2.push_back(run_evaluation_and_construction_task(b, cuda_streams[current_stream_id]));
+    current_stream_id = (current_stream_id + 1) % num_cuda_streams;
+  }
+
+  float current_min_dist = 0.0f;
+  int round = 0;
+  while (true) {
+    ++round;
+    const size_t aligned_slots = chains.empty() ? 0 : chains[0].side1.size();
+    printf("Round: %d (pair refine, aligned_slots=%zu)\n", round, aligned_slots);
+
+    std::vector<PairRef> pairs;
+    current_min_dist = dist_chains_check(chains, pairs);
+    printf("[current_min_dist] %lf\n", current_min_dist);
+    printf("  pairs to refine: %zu\n", pairs.size());
+
+    if (pairs.empty()) break;
+    if (round == max_layers) break;
+    if (round == 1) global_nuv = next_nuv;
+
+    if (chains.size() != 1) {
+      printf("ERROR! expected single aligned chain\n");
+      std::exit(-1);
+    }
+    auto &ch = chains[0];
+    struct DistRefineJob {
+      EvalAndConstructTask e1;
+      EvalAndConstructTask e2;
+    };
+    std::vector<DistRefineJob> jobs;
+    jobs.reserve(pairs.size());
+    for (const auto &pr : pairs) {
+      std::vector<AABBResult> slot1{ch.side1[static_cast<size_t>(pr.slot)]};
+      std::vector<AABBResult> slot2{ch.side2[static_cast<size_t>(pr.slot)]};
+      auto r1 = find_aabb(static_cast<size_t>(pr.i), slot1);
+      auto r2 = find_aabb(static_cast<size_t>(pr.j), slot2);
+      if (r1.first == static_cast<size_t>(-1) || r2.first == static_cast<size_t>(-1)) {
+        printf("ERROR! bad pair ref slot=%d i=%d j=%d\n", pr.slot, pr.i, pr.j);
+        std::exit(-1);
+      }
+      jobs.push_back({make_refine_task(t1, slot1[r1.first], static_cast<int>(r1.second), 1, global_nuv),
+                      make_refine_task(t2, slot2[r2.first], static_cast<int>(r2.second), 2, global_nuv)});
+    }
+
+    DistChain next;
+    next.side1.resize(jobs.size());
+    next.side2.resize(jobs.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if (jobs.size() > 2)
+#endif
+    for (size_t k = 0; k < jobs.size(); ++k) {
+#ifdef _OPENMP
+      const int sid = omp_get_thread_num() % num_cuda_streams;
+#else
+      const int sid = 0;
+#endif
+      EvalAndConstructTask je1 = jobs[k].e1;
+      EvalAndConstructTask je2 = jobs[k].e2;
+      next.side1[k] = run_evaluation_and_construction_task(je1, cuda_streams[sid]);
+      next.side2[k] = run_evaluation_and_construction_task(je2, cuda_streams[sid]);
+    }
+    chains[0] = std::move(next);
+  }
+  return current_min_dist;
 }
 
 static std::pair<size_t, size_t> find_aabb(size_t id, std::vector<AABBResult> &aabbs) {
@@ -183,6 +712,14 @@ static std::pair<size_t, size_t> find_aabb(size_t id, std::vector<AABBResult> &a
 float minimum_distance(const EvalAndConstructTask &t1, const EvalAndConstructTask &t2) {
   CAD_PROFILE_SCOPE("minimum_distance");
   std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+  if (dist_use_pair_refine()) {
+    const float d = minimum_distance_pair_refine(t1, t2);
+    if (use_time) {
+      auto end = std::chrono::steady_clock::now();
+      printf("Elapsed: %lfms\n", std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count() / 1000.0);
+    }
+    return d;
+  }
   float current_min_dist = 0.0f;
   std::queue<EvalAndConstructTask> eval_queue;
   std::vector<AABBResult> aabb_1_queue;

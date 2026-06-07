@@ -6,6 +6,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #ifdef USE_ASCEND_ACL
 #include <acl/acl.h>
@@ -46,6 +51,10 @@ void init_cad() {
     std::exit(1);
   }
   workspace_offset.store(0);
+#ifdef _OPENMP
+  omp_set_dynamic(0);
+  omp_set_max_active_levels(2);
+#endif
 }
 
 void deinit_cad() {
@@ -135,12 +144,55 @@ inline T CadMax(T a, T b) {
 }
 
 int PrefixSumAdd(const int32_t *d_input, int32_t *d_output, size_t size) {
+  if (size == 0) return 0;
+#ifdef _OPENMP
+  if (size >= 4096) {
+    int nth = omp_get_max_threads();
+    if (nth > 64) nth = 64;
+    if (nth > static_cast<int>(size)) nth = static_cast<int>(size);
+    if (nth < 1) nth = 1;
+    std::vector<size_t> start(static_cast<size_t>(nth) + 1);
+    for (int t = 0; t <= nth; ++t) {
+      start[static_cast<size_t>(t)] = static_cast<size_t>(t) * size / static_cast<size_t>(nth);
+    }
+#pragma omp parallel num_threads(nth)
+    {
+      const int t = omp_get_thread_num();
+      const size_t s = start[static_cast<size_t>(t)];
+      const size_t e = start[static_cast<size_t>(t + 1)];
+      int32_t acc = 0;
+      for (size_t i = s; i < e; ++i) {
+        acc += d_input[i];
+        d_output[i] = acc;
+      }
+    }
+    std::vector<int32_t> chunk_sum(static_cast<size_t>(nth), 0);
+    for (int t = 0; t < nth; ++t) {
+      const size_t s = start[static_cast<size_t>(t)];
+      const size_t e = start[static_cast<size_t>(t + 1)];
+      if (e > s) chunk_sum[static_cast<size_t>(t)] = d_output[e - 1];
+    }
+    std::vector<int32_t> off(static_cast<size_t>(nth), 0);
+    for (int t = 1; t < nth; ++t) {
+      off[static_cast<size_t>(t)] = off[static_cast<size_t>(t - 1)] + chunk_sum[static_cast<size_t>(t - 1)];
+    }
+#pragma omp parallel num_threads(nth)
+    {
+      const int t = omp_get_thread_num();
+      const int32_t add = off[static_cast<size_t>(t)];
+      const size_t s = start[static_cast<size_t>(t)];
+      const size_t e = start[static_cast<size_t>(t + 1)];
+      for (size_t i = s; i < e; ++i) d_output[i] += add;
+    }
+    return d_output[size - 1];
+  }
+#endif
   int32_t acc = 0;
   for (size_t i = 0; i < size; ++i) {
     acc += d_input[i];
     d_output[i] = acc;
   }
-  return size == 0 ? 0 : d_output[size - 1];
+  return d_output[size - 1];
 }
 
 // FORMER used `get_SecondDeriv` + multi-stage `reduce_Max` + `reduce_M_K` on device. Max is associative, so
@@ -150,23 +202,48 @@ void compute_K(float *d_evalresults, float *d_deriv, float *d_k, int n) {
   float max_uu = -FLT_MAX;
   float max_uv = -FLT_MAX;
   float max_vv = -FLT_MAX;
-  int point_cnt = n * n;
-
-  for (int i = 0; i < point_cnt; ++i) {
-    float uu = CadMax(std::fabs(d_evalresults[i * 18 + 9]),
-                      CadMax(std::fabs(d_evalresults[i * 18 + 10]), std::fabs(d_evalresults[i * 18 + 11])));
-    float uv = CadMax(std::fabs(d_evalresults[i * 18 + 12]),
-                      CadMax(std::fabs(d_evalresults[i * 18 + 13]), std::fabs(d_evalresults[i * 18 + 14])));
-    float vv = CadMax(std::fabs(d_evalresults[i * 18 + 15]),
-                      CadMax(std::fabs(d_evalresults[i * 18 + 16]), std::fabs(d_evalresults[i * 18 + 17])));
-    d_deriv[i * 3] = uu;
-    d_deriv[i * 3 + 1] = uv;
-    d_deriv[i * 3 + 2] = vv;
-    max_uu = CadMax(max_uu, uu);
-    max_uv = CadMax(max_uv, uv);
-    max_vv = CadMax(max_vv, vv);
+  const int point_cnt = n * n;
+  if (point_cnt <= 0) {
+    *d_k = 0.0f;
+    return;
+  }
+#ifdef _OPENMP
+  if (point_cnt > 256) {
+#pragma omp parallel for schedule(static) reduction(max : max_uu) reduction(max : max_uv) reduction(max : max_vv)
+    for (int i = 0; i < point_cnt; ++i) {
+      const float uu = CadMax(std::fabs(d_evalresults[i * 18 + 9]),
+                              CadMax(std::fabs(d_evalresults[i * 18 + 10]), std::fabs(d_evalresults[i * 18 + 11])));
+      const float uv = CadMax(std::fabs(d_evalresults[i * 18 + 12]),
+                              CadMax(std::fabs(d_evalresults[i * 18 + 13]), std::fabs(d_evalresults[i * 18 + 14])));
+      const float vv = CadMax(std::fabs(d_evalresults[i * 18 + 15]),
+                              CadMax(std::fabs(d_evalresults[i * 18 + 16]), std::fabs(d_evalresults[i * 18 + 17])));
+      d_deriv[i * 3] = uu;
+      d_deriv[i * 3 + 1] = uv;
+      d_deriv[i * 3 + 2] = vv;
+      max_uu = CadMax(max_uu, uu);
+      max_uv = CadMax(max_uv, uv);
+      max_vv = CadMax(max_vv, vv);
+    }
+  } else
+#endif
+  {
+    for (int i = 0; i < point_cnt; ++i) {
+      const float uu = CadMax(std::fabs(d_evalresults[i * 18 + 9]),
+                              CadMax(std::fabs(d_evalresults[i * 18 + 10]), std::fabs(d_evalresults[i * 18 + 11])));
+      const float uv = CadMax(std::fabs(d_evalresults[i * 18 + 12]),
+                              CadMax(std::fabs(d_evalresults[i * 18 + 13]), std::fabs(d_evalresults[i * 18 + 14])));
+      const float vv = CadMax(std::fabs(d_evalresults[i * 18 + 15]),
+                              CadMax(std::fabs(d_evalresults[i * 18 + 16]), std::fabs(d_evalresults[i * 18 + 17])));
+      d_deriv[i * 3] = uu;
+      d_deriv[i * 3 + 1] = uv;
+      d_deriv[i * 3 + 2] = vv;
+      max_uu = CadMax(max_uu, uu);
+      max_uv = CadMax(max_uv, uv);
+      max_vv = CadMax(max_vv, vv);
+    }
   }
 
-  int side = n > 1 ? (n - 1) : 1;
-  *d_k = (max_uu / (side * side) + 2.0f * max_uv / (side * side) + max_vv / (side * side)) / 8.0f;
+  const int side = n > 1 ? (n - 1) : 1;
+  const float side2 = static_cast<float>(side) * static_cast<float>(side);
+  *d_k = (max_uu / side2 + 2.0f * max_uv / side2 + max_vv / side2) / 8.0f;
 }

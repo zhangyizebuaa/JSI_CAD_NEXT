@@ -1,1 +1,24 @@
 build/
+build_check/
+.idea/
+
+# Profiling and benchmark outputs
+bench_omp_*.csv
+bench_omp_*.txt
+perf_*.data
+perf_*.data.old
+perf_*.txt
+perf_*.log
+perf_analysis_*.txt
+dist.folded
+dist.svg
+*.folded
+*.pftrace
+
+# Local profiling tool drops
+FlameGraph-master/
+tools/perfetto/
+
+# Ad-hoc notes and captures
+t.data*
+tat*

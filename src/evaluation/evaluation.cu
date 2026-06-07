@@ -359,7 +359,7 @@ void EG_spline2dDeriv_irrational(int *ivec, float *data, float ustep, float vste
                                  int nuv, float *results) {
   CAD_PROFILE_SCOPE("EG_spline2dDeriv_irrational");
   EvalContext ctx = BuildEvalContext(ivec, data);
-#pragma omp parallel for schedule(static) collapse(2) if (nuv > 32)
+#pragma omp parallel for schedule(static) collapse(2) if (nuv * nuv > 4096)
   for (int idy = 0; idy < nuv; ++idy) {
     for (int idx = 0; idx < nuv; ++idx) {
       int offset = idx + idy * nuv;
@@ -374,7 +374,7 @@ void EG_spline2dDeriv_irrational_opt(int *ivec, float *data, float ustep, float 
   EvalContext ctx = BuildEvalContext(ivec, data);
   int y0 = ystart < 0 ? 0 : ystart;
   int y1 = yend > nuv ? nuv : yend;
-#pragma omp parallel for schedule(static) collapse(2) if ((y1 - y0) > 16)
+#pragma omp parallel for schedule(static) collapse(2) if ((y1 - y0) * nuv > 4096)
   for (int idy = y0; idy < y1; ++idy) {
     for (int idx = 0; idx < nuv; ++idx) {
       int offset = idx + idy * nuv;
@@ -387,14 +387,5 @@ void evalWithCuda(int *ivec, float *data, int ndata, float ustep, float vstep, f
                   float *results) {
   CAD_PROFILE_SCOPE("evalWithCuda");
   (void)ndata;
-  // FORMER `evalWithCuda`: PIPELINE_SIZE strips along v, each strip calls `EG_spline2dDeriv_irrational_opt` on device.
-#define PIPELINE_SIZE 4
-  int pipeline_split_size = (nuv + PIPELINE_SIZE - 1) / PIPELINE_SIZE;
-  for (int i = 0; i < PIPELINE_SIZE; i++) {
-    int ystart = pipeline_split_size * i;
-    int yend = MIN(nuv, pipeline_split_size * (i + 1));
-    if (ystart >= yend) break;
-    EG_spline2dDeriv_irrational_opt(ivec, data, ustep, vstep, ustart, vstart, nuv, ystart, yend, results);
-  }
-#undef PIPELINE_SIZE
+  EG_spline2dDeriv_irrational(ivec, data, ustep, vstep, ustart, vstart, nuv, results);
 }
