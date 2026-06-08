@@ -13,6 +13,13 @@
 #include <omp.h>
 #endif
 
+#if defined(JSI_CAD_EXPLICIT_SVE) && defined(__ARM_FEATURE_SVE)
+#include <arm_sve.h>
+#define JSI_CAD_HAS_SVE 1
+#else
+#define JSI_CAD_HAS_SVE 0
+#endif
+
 #include "common/common.cuh"
 #include "common/profiler.hpp"
 #include "evaluation/evaluation.cuh"
@@ -65,6 +72,39 @@ static inline bool AabbOverlap(int i, int j, const float *center1, const float *
          std::fabs(y_center_1 - y_center_2) < (y_half_size_1 + y_half_size_2) &&
          std::fabs(z_center_1 - z_center_2) < (z_half_size_1 + z_half_size_2);
 }
+
+#if JSI_CAD_HAS_SVE
+static inline int AabbOverlapFlagsSVE(int i, int j, int j_end, const float *center1, const float *radius1,
+                                      const float *center2, const float *radius2, uint32_t *flags) {
+  const svbool_t pg = svwhilelt_b32(j, j_end);
+  const svint32_t x_idx = svindex_s32(j * 3, 3);
+  const svint32_t y_idx = svindex_s32(j * 3 + 1, 3);
+  const svint32_t z_idx = svindex_s32(j * 3 + 2, 3);
+
+  const svfloat32_t cx1 = svdup_f32(center1[i * 3]);
+  const svfloat32_t cy1 = svdup_f32(center1[i * 3 + 1]);
+  const svfloat32_t cz1 = svdup_f32(center1[i * 3 + 2]);
+  const svfloat32_t rx1 = svdup_f32(radius1[i * 3]);
+  const svfloat32_t ry1 = svdup_f32(radius1[i * 3 + 1]);
+  const svfloat32_t rz1 = svdup_f32(radius1[i * 3 + 2]);
+
+  const svfloat32_t cx2 = svld1_gather_s32index_f32(pg, center2, x_idx);
+  const svfloat32_t cy2 = svld1_gather_s32index_f32(pg, center2, y_idx);
+  const svfloat32_t cz2 = svld1_gather_s32index_f32(pg, center2, z_idx);
+  const svfloat32_t rx2 = svld1_gather_s32index_f32(pg, radius2, x_idx);
+  const svfloat32_t ry2 = svld1_gather_s32index_f32(pg, radius2, y_idx);
+  const svfloat32_t rz2 = svld1_gather_s32index_f32(pg, radius2, z_idx);
+
+  svbool_t hit = svcmplt_f32(pg, svabs_f32_x(pg, svsub_f32_x(pg, cx1, cx2)), svadd_f32_x(pg, rx1, rx2));
+  hit = svand_b_z(pg, hit,
+                  svcmplt_f32(pg, svabs_f32_x(pg, svsub_f32_x(pg, cy1, cy2)), svadd_f32_x(pg, ry1, ry2)));
+  hit = svand_b_z(pg, hit,
+                  svcmplt_f32(pg, svabs_f32_x(pg, svsub_f32_x(pg, cz1, cz2)), svadd_f32_x(pg, rz1, rz2)));
+  if (!svptest_any(pg, hit)) return 0;
+  svst1_u32(pg, flags, svsel_u32(hit, svdup_u32(1), svdup_u32(0)));
+  return static_cast<int>(svcntp_b32(svptrue_b32(), pg));
+}
+#endif
 
 static void gather_idx_kernel_host(int *data_out, size_t size, const int *pos, const int *pre) {
   for (size_t i = 0; i < size; ++i) {
@@ -265,6 +305,23 @@ static int intersect_matrix_collect_pairs(int n1, const float *c1, const float *
 #pragma omp single
     { thread_bufs.resize(static_cast<size_t>(omp_get_num_threads())); }
     auto &local = thread_bufs[static_cast<size_t>(tid)];
+#if JSI_CAD_HAS_SVE
+#pragma omp for schedule(static) nowait
+    for (int i = 0; i < n1; ++i) {
+      const int vl = static_cast<int>(svcntw());
+      uint32_t hit_flags[64];
+      for (int j = 0; j < n2; j += vl) {
+        const int j_end = std::min(j + vl, n2);
+        const int lanes = AabbOverlapFlagsSVE(i, j, j_end, c1, r1, c2, r2, hit_flags);
+        if (lanes == 0) continue;
+        for (int lane = 0; lane < lanes; ++lane) {
+          if (!hit_flags[lane]) continue;
+          const int jj = j + lane;
+          if (AabbOverlap(i, jj, c1, r1, c2, r2)) local.push_back({i, jj});
+        }
+      }
+    }
+#else
 #pragma omp for collapse(2) schedule(static) nowait
     for (int i = 0; i < n1; ++i) {
       for (int j = 0; j < n2; ++j) {
@@ -273,6 +330,7 @@ static int intersect_matrix_collect_pairs(int n1, const float *c1, const float *
         }
       }
     }
+#endif
   }
   int count = 0;
   for (auto &local : thread_bufs) {
@@ -285,6 +343,25 @@ static int intersect_matrix_collect_pairs(int n1, const float *c1, const float *
 #else
   int count = 0;
   for (int i = 0; i < n1; ++i) {
+#if JSI_CAD_HAS_SVE
+    const int vl = static_cast<int>(svcntw());
+    uint32_t hit_flags[64];
+    for (int j = 0; j < n2; j += vl) {
+      const int j_end = std::min(j + vl, n2);
+      const int lanes = AabbOverlapFlagsSVE(i, j, j_end, c1, r1, c2, r2, hit_flags);
+      if (lanes == 0) continue;
+      for (int lane = 0; lane < lanes; ++lane) {
+        if (!hit_flags[lane]) continue;
+        const int jj = j + lane;
+        if (count >= max_out) return count;
+        if (AabbOverlap(i, jj, c1, r1, c2, r2)) {
+          out[count].i = i;
+          out[count].j = jj;
+          ++count;
+        }
+      }
+    }
+#else
     for (int j = 0; j < n2; ++j) {
       if (count >= max_out) return count;
       if (AabbOverlap(i, j, c1, r1, c2, r2)) {
@@ -293,6 +370,7 @@ static int intersect_matrix_collect_pairs(int n1, const float *c1, const float *
         ++count;
       }
     }
+#endif
   }
   return count;
 #endif
