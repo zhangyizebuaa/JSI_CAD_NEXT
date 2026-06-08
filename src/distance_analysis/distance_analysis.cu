@@ -15,6 +15,15 @@
 #include <omp.h>
 #endif
 
+#if defined(JSI_CAD_EXPLICIT_SVE) && defined(__ARM_FEATURE_SVE)
+#include <arm_sve.h>
+#define JSI_CAD_HAS_SVE 1
+#define JSI_CAD_SVE_TOPK 1
+#else
+#define JSI_CAD_HAS_SVE 0
+#define JSI_CAD_SVE_TOPK 0
+#endif
+
 #include "evaluation/evaluation.cuh"
 #include "jsi_cad.hpp"
 #include "common/profiler.hpp"
@@ -60,6 +69,34 @@ static inline float CenterDistanceSq(size_t i, size_t j, const float *c1, const 
   const float dz = c1[i * 3 + 2] - c2[j * 3 + 2];
   return dx * dx + dy * dy + dz * dz;
 }
+
+static inline void TopKPushSqDispatch(float *buf, int k, float d2);
+
+#if JSI_CAD_HAS_SVE
+static inline svfloat32_t CenterDistanceSqSVE(size_t i, int j, const float *c1, const float *c2, svbool_t pg) {
+  const svint32_t x_idx = svindex_s32(j * 3, 3);
+  const svint32_t y_idx = svindex_s32(j * 3 + 1, 3);
+  const svint32_t z_idx = svindex_s32(j * 3 + 2, 3);
+  const svfloat32_t x1 = svdup_f32(c1[i * 3]);
+  const svfloat32_t y1 = svdup_f32(c1[i * 3 + 1]);
+  const svfloat32_t z1 = svdup_f32(c1[i * 3 + 2]);
+  const svfloat32_t dx = svsub_f32_x(pg, x1, svld1_gather_s32index_f32(pg, c2, x_idx));
+  const svfloat32_t dy = svsub_f32_x(pg, y1, svld1_gather_s32index_f32(pg, c2, y_idx));
+  const svfloat32_t dz = svsub_f32_x(pg, z1, svld1_gather_s32index_f32(pg, c2, z_idx));
+  svfloat32_t d2 = svmul_f32_x(pg, dx, dx);
+  d2 = svadd_f32_x(pg, d2, svmul_f32_x(pg, dy, dy));
+  return svadd_f32_x(pg, d2, svmul_f32_x(pg, dz, dz));
+}
+
+static inline bool DistSVEBatchCannotEnterTopK(size_t i, int j, int j_end, const float *c1, const float *c2,
+                                               float current_kth) {
+  if (!std::isfinite(current_kth) || current_kth >= kDistInf) return false;
+  const svbool_t pg = svwhilelt_b32(j, j_end);
+  const float batch_min = svminv_f32(pg, CenterDistanceSqSVE(i, j, c1, c2, pg));
+  const float eps = 1.0e-6f * std::max(1.0f, std::fabs(current_kth));
+  return batch_min >= current_kth + eps;
+}
+#endif
 
 static inline void TopKPushSq(float *buf, int k, float d2) {
   if (d2 >= buf[k - 1]) return;
@@ -404,6 +441,22 @@ static void dist_matrix_topk(int n1, int n2, const float *c1, const float *c2, f
         const long long i1 = std::min(i0 + kDistTile, cnt1_ll);
         const long long j1 = std::min(j0 + kDistTile, cnt2_ll);
         for (long long i = i0; i < i1; ++i) {
+#if JSI_CAD_HAS_SVE && JSI_CAD_SVE_TOPK
+          if (topk == 8) {
+            const int vl = static_cast<int>(svcntw());
+            for (long long j = j0; j < j1; j += vl) {
+              const long long je = std::min(j + vl, j1);
+              if (DistSVEBatchCannotEnterTopK(static_cast<size_t>(i), static_cast<int>(j), static_cast<int>(je), c1,
+                                              c2, local[7])) {
+                continue;
+              }
+              for (long long jj = j; jj < je; ++jj) {
+                TopKPushSq8(local, CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(jj), c1, c2));
+              }
+            }
+            continue;
+          }
+#endif
           for (long long j = j0; j < j1; ++j) {
             TopKPushSqDispatch(local, topk, CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(j), c1, c2));
           }
@@ -418,6 +471,22 @@ static void dist_matrix_topk(int n1, int n2, const float *c1, const float *c2, f
       const long long i1 = std::min(i0 + kDistTile, cnt1_ll);
       const long long j1 = std::min(j0 + kDistTile, cnt2_ll);
       for (long long i = i0; i < i1; ++i) {
+#if JSI_CAD_HAS_SVE && JSI_CAD_SVE_TOPK
+        if (topk == 8) {
+          const int vl = static_cast<int>(svcntw());
+          for (long long j = j0; j < j1; j += vl) {
+            const long long je = std::min(j + vl, j1);
+            if (DistSVEBatchCannotEnterTopK(static_cast<size_t>(i), static_cast<int>(j), static_cast<int>(je), c1, c2,
+                                            local[7])) {
+              continue;
+            }
+            for (long long jj = j; jj < je; ++jj) {
+              TopKPushSq8(local, CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(jj), c1, c2));
+            }
+          }
+          continue;
+        }
+#endif
         for (long long j = j0; j < j1; ++j) {
           TopKPushSqDispatch(local, topk, CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(j), c1, c2));
         }
@@ -438,13 +507,34 @@ static int dist_matrix_collect_pairs(int n1, int n2, const float *c1, const floa
 #pragma omp single
     { thread_bufs.resize(static_cast<size_t>(omp_get_num_threads())); }
     auto &local = thread_bufs[static_cast<size_t>(tid)];
+#if JSI_CAD_HAS_SVE
+#pragma omp for schedule(static) nowait
+#else
 #pragma omp for collapse(2) schedule(static) nowait
+#endif
     for (int i = 0; i < n1; ++i) {
+#if JSI_CAD_HAS_SVE
+      const int vl = static_cast<int>(svcntw());
+      const svfloat32_t kth = svdup_f32(kth_sq + 1.0e-5f);
+      for (int j = 0; j < n2; j += vl) {
+        const svbool_t pg = svwhilelt_b32(j, n2);
+        const svfloat32_t d2v = CenterDistanceSqSVE(static_cast<size_t>(i), j, c1, c2, pg);
+        const svbool_t hit = svcmple_f32(pg, d2v, kth);
+        if (!svptest_any(pg, hit)) continue;
+        const int end = std::min(j + vl, n2);
+        for (int jj = j; jj < end; ++jj) {
+          if (CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(jj), c1, c2) <= kth_sq) {
+            local.push_back(IdxPair{i, jj});
+          }
+        }
+      }
+#else
       for (int j = 0; j < n2; ++j) {
         if (CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(j), c1, c2) <= kth_sq) {
           local.push_back({i, j});
         }
       }
+#endif
     }
   }
   int count = 0;
@@ -458,6 +548,25 @@ static int dist_matrix_collect_pairs(int n1, int n2, const float *c1, const floa
 #else
   int count = 0;
   for (int i = 0; i < n1; ++i) {
+#if JSI_CAD_HAS_SVE
+    const int vl = static_cast<int>(svcntw());
+    const svfloat32_t kth = svdup_f32(kth_sq + 1.0e-5f);
+    for (int j = 0; j < n2; j += vl) {
+      const svbool_t pg = svwhilelt_b32(j, n2);
+      const svfloat32_t d2v = CenterDistanceSqSVE(static_cast<size_t>(i), j, c1, c2, pg);
+      const svbool_t hit = svcmple_f32(pg, d2v, kth);
+      if (!svptest_any(pg, hit)) continue;
+      const int end = std::min(j + vl, n2);
+      for (int jj = j; jj < end; ++jj) {
+        if (count >= max_out) return count;
+        if (CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(jj), c1, c2) <= kth_sq) {
+          out[count].i = i;
+          out[count].j = jj;
+          ++count;
+        }
+      }
+    }
+#else
     for (int j = 0; j < n2; ++j) {
       if (count >= max_out) return count;
       if (CenterDistanceSq(static_cast<size_t>(i), static_cast<size_t>(j), c1, c2) <= kth_sq) {
@@ -466,6 +575,7 @@ static int dist_matrix_collect_pairs(int n1, int n2, const float *c1, const floa
         ++count;
       }
     }
+#endif
   }
   return count;
 #endif

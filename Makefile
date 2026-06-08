@@ -27,11 +27,12 @@ HOTSPOT_ISA_FLAGS    :=
 ifeq ($(UNAME_M),aarch64)
 HOTSPOT_ISA_FLAGS    := -mcpu=native -fno-math-errno
 endif
-# SVE auto-vector on distance (+ int prefix sum in common); eval/intersect keep generic ISA for stable branches.
+# SVE auto-vector on common/distance; explicit SVE prefilter is limited to distance.
+DIST_SVE_FLAGS       ?= -DJSI_CAD_EXPLICIT_SVE
 COMMON_CXXFLAGS      ?= $(CXXFLAGS) $(HOTSPOT_ISA_FLAGS)
 EVAL_CXXFLAGS        ?= $(CXXFLAGS)
 INTERSECT_CXXFLAGS   ?= $(CXXFLAGS)
-DIST_CXXFLAGS        ?= $(CXXFLAGS) $(HOTSPOT_ISA_FLAGS)
+DIST_CXXFLAGS        ?= $(CXXFLAGS) $(HOTSPOT_ISA_FLAGS) $(DIST_SVE_FLAGS)
 # Legacy alias (no longer adds -ffast-math):
 ifeq ($(DIST_NATIVE),1)
 DIST_CXXFLAGS        += $(HOTSPOT_ISA_FLAGS)
